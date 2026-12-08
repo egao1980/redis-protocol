@@ -1,0 +1,33 @@
+(defsystem "redis-protocol"
+  :version "0.1.0"
+  :description "Redis / Valkey client over RESP3: connection (TCP, TLS, AUTH, SELECT, reconnect), typed commands (strings, keys, hashes, lists, sets, sorted sets, streams, scripts), pipelines, MULTI / EXEC / WATCH, pub/sub"
+  :author "egao1980"
+  :license "MIT"
+  :depends-on ((:version "encoding-protocol" "0.3.0")
+               "flexi-streams"
+               "usocket" (:version "io-socket" "0.2.0") (:version "quri" "0.7.2") "cl-stack-ssl"
+               "bordeaux-threads")
+  :serial t
+  :pathname "src"
+  :components ((:file "package")
+               (:file "conditions")
+               (:file "resp3")
+               (:file "connection")
+               (:file "commands")
+               (:file "pipeline")
+               (:file "pubsub"))
+  :in-order-to ((test-op (test-op "redis-protocol/tests"))))
+
+(defsystem "redis-protocol/tests"
+  :depends-on ("redis-protocol" "rove" "bordeaux-threads")
+  :pathname "tests"
+  :serial t
+  :components ((:file "package")
+               (:file "codec-test")
+               (:file "pipeline-test")
+               (:file "live-test")
+               (:file "parity-test")
+               (:static-file "parity/redis-py.sexp"))
+  :perform (test-op (o c)
+             (unless (symbol-call :rove :run c)
+               (error "tests failed for ~A" (component-name c)))))

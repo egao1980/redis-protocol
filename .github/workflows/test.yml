@@ -1,0 +1,41 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+
+  # Live commands + redis-py parity against a real redis-server (apt).
+  live:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REDIS_TEST_HOST: "127.0.0.1"
+      REDIS_TEST_PORT: "6379"
+      REDIS_TEST_REQUIRED: "1"   # fail, never skip, without the server
+    steps:
+      - uses: actions/checkout@v5
+      - name: Start redis-server
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q redis-server
+          sudo systemctl stop redis-server || true
+          redis-server --port 6379 --bind 127.0.0.1 --save "" --appendonly no --daemonize yes
+          for i in $(seq 1 20); do redis-cli -p 6379 ping && break; sleep 0.5; done
+          redis-server --version
+      - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: install
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: test
