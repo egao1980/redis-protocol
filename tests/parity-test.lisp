@@ -3,7 +3,7 @@
 ;;; Replay the scripts frozen by parity/gen_redis_py.py (redis-py, RESP3)
 ;;; against the live server and compare reply by reply. redis-py reads a
 ;;; RESP3 set as a list, so a set is compared to its array without order;
-;;; redis-py drops the ERR prefix of an error, so errors match by suffix.
+;;; redis-py drops the code of an error, so errors match by containment.
 
 (defun %fixture ()
   (with-open-file (in (asdf:system-relative-pathname "redis-protocol"
@@ -46,9 +46,9 @@
           (= (redis-protocol::%parse-double (second expected)) (second got))))
     ((and (consp expected) (eq :error (first expected)))
      (and (consp got) (eq :error (first got))
-          (let ((e (second expected)) (g (second got)))
-            (and (<= (length e) (length g))
-                 (string= e g :start2 (- (length g) (length e)))))))
+          ;; redis-py drops the code; servers differ in trailing hints
+          ;; (Valkey 9 / Redis 8 NOSCRIPT), so the text must be contained.
+          (search (second expected) (second got))))
     ((and (consp expected) (eq :map (first expected)))
      (and (consp got) (eq :map (first got))
           (%same-bag-p (rest expected) (rest got)
