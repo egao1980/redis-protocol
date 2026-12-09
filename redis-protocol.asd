@@ -1,7 +1,7 @@
 (defsystem "redis-protocol"
   :version "0.1.0"
   :description "Redis / Valkey client over RESP3: connection (TCP, TLS, AUTH, SELECT, reconnect), typed commands (strings, keys, hashes, lists, sets, sorted sets, streams, scripts), pipelines, MULTI / EXEC / WATCH, pub/sub"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "encoding-protocol" "0.3.0")
                "flexi-streams"
