@@ -19,6 +19,7 @@
    (db :initarg :db :reader redis-connection-db :initform 0)
    (tls :initarg :tls :reader redis-connection-tls :initform nil)
    (tls-verify :initarg :tls-verify :initform :required)
+   (tls-ca-file :initarg :tls-ca-file :initform nil)
    (client-name :initarg :client-name :initform nil)
    (connect-timeout :initarg :connect-timeout :initform 5)
    (retries :initarg :retries :reader redis-connection-retries :initform 1)
@@ -271,6 +272,7 @@ values masked (redis://user:***@host, see %REDACT-URL)."
 (defun redis-connection-initargs (caller &rest args
                                   &key stream send-fn url host port username
                                     password db tls (tls-verify :required)
+                                    tls-ca-file
                                     client-name (connect-timeout 5) (retries 1)
                                     (retry-delay 1/10))
   "Check MAKE-REDIS-CONNECTION ARGS and resolve the URL. → initargs for
@@ -284,15 +286,19 @@ constructor in error reports. ARGS are either:
    new connection, up to RETRIES resends: the first at once, then after
    RETRY-DELAY seconds, doubled each time, capped at 2 s. CONNECT-TIMEOUT
    (seconds, NIL for none) bounds the connect, the TLS handshake and each
-   command. Explicit keywords win over URL parts. TLS-VERIFY is cl+ssl's
-   :VERIFY (:REQUIRED by default). CL:CLOSE or WITH-REDIS-CONNECTION releases
-   the connection.
+   command. Explicit keywords win over URL parts. TLS goes through
+   CL-STACK-SSL:MAKE-TLS-CLIENT-STREAM: TLS-VERIFY :REQUIRED (default)
+   checks the chain and the host name (an IP address: the certificate's IP
+   entries), :OPTIONAL, or NIL for no check; TLS-CA-FILE (PEM) trusts only
+   its certificates, with the stack's TLS defaults. A failed handshake is a
+   REDIS-CONNECTION-ERROR whose CAUSE is a CL-STACK-SSL:TLS-ERROR. CL:CLOSE
+   or WITH-REDIS-CONNECTION releases the connection.
  - :STREAM, an (unsigned-byte 8) stream the caller owns, or
  - :SEND-FN, a function of the command list returning the decoded reply.
 A caller's channel (:STREAM or :SEND-FN, only one of them) takes none of
 the connection options: :HOST, :URL, :PORT, :USERNAME, :PASSWORD, :DB,
-:TLS, :TLS-VERIFY and :CLIENT-NAME (non-NIL) signal REDIS-ERROR rather
-than be ignored, since no handshake runs on it."
+:TLS, :TLS-VERIFY, :TLS-CA-FILE and :CLIENT-NAME (non-NIL) signal
+REDIS-ERROR rather than be ignored, since no handshake runs on it."
   (declare (ignore port username password db tls))
   (when (and stream send-fn)
     (error 'redis-error
@@ -306,7 +312,7 @@ than be ignored, since no handshake runs on it."
   (when (or stream send-fn)
     ;; No handshake runs on a caller's channel: these would be dropped
     ;; silently. (Only the names in the report, never a value.)
-    (let ((ignored (loop for key in '(:port :username :password :db :tls :tls-verify :client-name)
+    (let ((ignored (loop for key in '(:port :username :password :db :tls :tls-verify :tls-ca-file :client-name)
                          when (getf args key)
                            collect key)))
       (when ignored
@@ -338,6 +344,7 @@ than be ignored, since no handshake runs on it."
               :db db
               :tls (opt :tls nil)
               :tls-verify tls-verify
+              :tls-ca-file tls-ca-file
               :client-name client-name
               :connect-timeout connect-timeout
               :retries retries
@@ -386,16 +393,14 @@ A blocking command (BLPOP, XREAD BLOCK) adds *EXTRA-TIMEOUT* seconds."
                          (,thunk))))
                 `(progn ,@body))
          ;; io-socket: IO-TIMEOUT (an idle window or the deadline passed) and
-         ;; IO-SOCKET-ERROR (reset, refused connect). cl+ssl exports no base
-         ;; condition; CL+SSL-ERROR is its root. On SBCL usocket leaves some
+         ;; IO-SOCKET-ERROR (reset, refused connect). On SBCL usocket leaves some
          ;; failures unmapped: getaddrinfo's EAI_ADDRFAMILY (::1 on a host
          ;; without IPv6) as SB-BSD-SOCKETS:NAME-SERVICE-ERROR, and EAFNOSUPPORT
          ;; from connect on Windows as an SB-BSD-SOCKETS:SOCKET-ERROR.
          ((or io-socket:io-timeout io-socket:io-socket-error
-              usocket:socket-error usocket:ns-error stream-error cl+ssl::cl+ssl-error
-              ;; A certificate that does not name the host: cl+ssl signals it as a
-              ;; plain ERROR, outside CL+SSL-ERROR.
-              cl+ssl::hostname-verification-error
+              usocket:socket-error usocket:ns-error stream-error
+              ;; handshake failures (TLS-ERROR) and cl+ssl's own on reads and writes
+              cl-stack-ssl:tls-error cl-stack-ssl:cl+ssl-error
               #+sbcl sb-bsd-sockets:socket-error
               #+sbcl sb-bsd-sockets:name-service-error
               #+sbcl sb-sys:deadline-timeout)
@@ -423,7 +428,7 @@ it, aborted so the close never waits for a peer that stopped reading."
            (handler-case
                (when (and stream (not (eq stream socket)))
                  (close stream :abort t))
-             ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil))
+             ((or stream-error usocket:socket-error cl-stack-ssl:cl+ssl-error) () nil))
         (handler-case
             (when socket (close socket :abort t))
           ((or stream-error usocket:socket-error) () nil)))
@@ -550,10 +555,11 @@ The TCP connection is an IO-SOCKET:DEADLINE-STREAM (a non-blocking socket
 on every OS): CONNECT-TIMEOUT bounds the connect and is the idle window of
 every read and write, and each command runs under WITH-IO-DEADLINE of the
 same length (see %WITH-TRANSPORT-ERRORS), so neither a server that stops
-answering nor one that stops reading can hang a command. TLS runs cl+ssl
-over the raw descriptor (the socket's own stream where io-socket has no
-descriptor), bounded by the same deadline."
-  (with-slots (host port tls tls-verify connect-timeout) backend
+answering nor one that stops reading can hang a command. TLS
+(CL-STACK-SSL:MAKE-TLS-CLIENT-STREAM) runs over the raw descriptor (the
+socket's own stream where io-socket has no descriptor), bounded by the same
+deadline."
+  (with-slots (host port tls tls-verify tls-ca-file connect-timeout) backend
     (let ((socket (%with-transport-errors (backend :deadline nil)
                     (io-socket:socket-connect host port
                                               :connect-timeout connect-timeout
@@ -564,11 +570,11 @@ descriptor), bounded by the same deadline."
       (unwind-protect
            (let ((stream (if tls
                              (%with-transport-errors (backend)
-                               (cl+ssl:make-ssl-client-stream
+                               (cl-stack-ssl:make-tls-client-stream
                                 (or (io-socket:deadline-stream-fd socket)
                                     (usocket:socket-stream
                                      (io-socket:deadline-stream-socket socket)))
-                                :hostname host :verify tls-verify))
+                                :hostname host :verify tls-verify :ca-file tls-ca-file))
                              socket)))
              (setf (redis-connection-stream backend) stream)
              (%handshake backend stream)
