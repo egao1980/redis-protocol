@@ -102,6 +102,24 @@
     (ok (typep (and cause (cl-stack-ssl:tls-error-cause cause)) 'cl-stack-ssl:cl+ssl-error)
         "cl+ssl's condition is kept")))
 
+(deftest-parametrize silent-peer-times-out
+    ((tls) :ids ("hello" "tls-handshake") (nil) (t))
+  (let ((done (bt2:make-semaphore)))
+    (%with-tls-server
+     (lambda (stream)
+       (declare (ignore stream))
+       ;; Bound a broken client's wait even if its deadline never fires.
+       (bt2:wait-on-semaphore done :timeout 5))
+     (lambda (port)
+       (with-redis-connection (c :host "127.0.0.1" :port port :tls tls
+                                 :connect-timeout 1 :retries 0)
+         (unwind-protect
+              (let ((result (handler-case (redis-ping c)
+                              (redis-connection-error (e) e))))
+                (ok (typep (%tls-cause result) 'io-socket:io-read-timeout))
+                (ok (not (redis-connection-connected-p c))))
+           (bt2:signal-semaphore done)))))))
+
 (deftest tls-ca-file-from-a-stream-is-refused
   (ok (signals (make-redis-connection :stream (make-broadcast-stream) :tls-ca-file "ca.pem")
                'redis-error)))

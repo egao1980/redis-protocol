@@ -369,49 +369,37 @@ REDIS-ERROR rather than be ignored, since no handshake runs on it."
               (redis-connection-port backend))
       "redis stream"))
 
+(defun %call-with-transport-errors (backend deadline thunk)
+  "Translate transport failures at the connection boundary. A blocking
+command gets its requested wait in addition to the normal command budget."
+  (flet ((run ()
+           (if (redis-connection-tls backend)
+               (io-socket:with-tls-io (funcall thunk))
+               (funcall thunk))))
+    (handler-case
+        (let ((timeout (and deadline (%managed-p backend)
+                            (slot-value backend 'connect-timeout))))
+          (if timeout
+              (io-socket:with-io-deadline ((+ timeout (or *extra-timeout* 0)))
+                (run))
+              (run)))
+      ((or io-socket:io-timeout io-socket:io-socket-error
+           usocket:socket-error usocket:ns-error stream-error
+           cl-stack-ssl:tls-error cl-stack-ssl:cl+ssl-error
+           ;; usocket leaves some name and address-family errors unmapped.
+           #+sbcl sb-bsd-sockets:socket-error
+           #+sbcl sb-bsd-sockets:name-service-error)
+          (e)
+        (error 'redis-connection-error :message (%endpoint backend) :cause e))
+      (redis-connection-error (e)
+        ;; Add the endpoint to decoder errors only once.
+        (if (redis-connection-error-cause e)
+            (error e)
+            (error 'redis-connection-error :message (%endpoint backend)
+                                           :cause (redis-error-message e)))))))
+
 (defmacro %with-transport-errors ((backend &key (deadline t)) &body body)
-  "Run BODY; a socket, name lookup, stream or TLS failure becomes
-REDIS-CONNECTION-ERROR with the original condition as its CAUSE (the
-report prints it). The decoder's own REDIS-CONNECTION-ERROR (EOF mid-reply)
-has no endpoint; it is re-signalled with the endpoint, the decoder's
-condition as its cause. With DEADLINE (the default) a managed connection
-runs BODY under IO-SOCKET:WITH-IO-DEADLINE of CONNECT-TIMEOUT seconds, so
-a command (or the TLS handshake) the server does not answer in time fails
-instead of blocking for ever; its IO-TIMEOUT is a transport failure too.
-A blocking command (BLPOP, XREAD BLOCK) adds *EXTRA-TIMEOUT* seconds."
-  (let ((b (gensym "BACKEND")) (seconds (gensym "SECONDS")) (thunk (gensym "THUNK")))
-    `(let ((,b ,backend))
-       (handler-case
-           ,(if deadline
-                `(flet ((,thunk () ,@body))
-                   (let ((,seconds (and (%managed-p ,b)
-                                        (slot-value ,b 'connect-timeout)
-                                        (+ (slot-value ,b 'connect-timeout)
-                                           (or *extra-timeout* 0)))))
-                     (if ,seconds
-                         (io-socket:with-io-deadline (,seconds) (,thunk))
-                         (,thunk))))
-                `(progn ,@body))
-         ;; io-socket: IO-TIMEOUT (an idle window or the deadline passed) and
-         ;; IO-SOCKET-ERROR (reset, refused connect). On SBCL usocket leaves some
-         ;; failures unmapped: getaddrinfo's EAI_ADDRFAMILY (::1 on a host
-         ;; without IPv6) as SB-BSD-SOCKETS:NAME-SERVICE-ERROR, and EAFNOSUPPORT
-         ;; from connect on Windows as an SB-BSD-SOCKETS:SOCKET-ERROR.
-         ((or io-socket:io-timeout io-socket:io-socket-error
-              usocket:socket-error usocket:ns-error stream-error
-              ;; handshake failures (TLS-ERROR) and cl+ssl's own on reads and writes
-              cl-stack-ssl:tls-error cl-stack-ssl:cl+ssl-error
-              #+sbcl sb-bsd-sockets:socket-error
-              #+sbcl sb-bsd-sockets:name-service-error
-              #+sbcl sb-sys:deadline-timeout)
-             (e)
-           (error 'redis-connection-error :message (%endpoint ,b) :cause e))
-         (redis-connection-error (e)
-           (if (redis-connection-error-cause e)
-               (error e)
-               (error 'redis-connection-error
-                      :message (%endpoint ,b)
-                      :cause (redis-error-message e))))))))
+  `(%call-with-transport-errors ,backend ,deadline (lambda () ,@body)))
 
 (defun %drop-connection (backend)
   "Close the managed connection, if any. A caller's :STREAM is left alone.
@@ -550,15 +538,8 @@ travels as a %SECRET, so no frame of a backtrace shows it."
       (%expect-ok backend stream (list "SELECT" (wire-text db))))))
 
 (defun %connect (backend)
-  "Open the managed connection and run the handshake. → the stream.
-The TCP connection is an IO-SOCKET:DEADLINE-STREAM (a non-blocking socket
-on every OS): CONNECT-TIMEOUT bounds the connect and is the idle window of
-every read and write, and each command runs under WITH-IO-DEADLINE of the
-same length (see %WITH-TRANSPORT-ERRORS), so neither a server that stops
-answering nor one that stops reading can hang a command. TLS
-(CL-STACK-SSL:MAKE-TLS-CLIENT-STREAM) runs over the raw descriptor (the
-socket's own stream where io-socket has no descriptor), bounded by the same
-deadline."
+  "Connect and run the handshake. Keep the deadline stream under TLS so
+CONNECT-TIMEOUT bounds reads and writes throughout the connection."
   (with-slots (host port tls tls-verify tls-ca-file connect-timeout) backend
     (let ((socket (%with-transport-errors (backend :deadline nil)
                     (io-socket:socket-connect host port
@@ -571,10 +552,7 @@ deadline."
            (let ((stream (if tls
                              (%with-transport-errors (backend)
                                (cl-stack-ssl:make-tls-client-stream
-                                (or (io-socket:deadline-stream-fd socket)
-                                    (usocket:socket-stream
-                                     (io-socket:deadline-stream-socket socket)))
-                                :hostname host :verify tls-verify :ca-file tls-ca-file))
+                                socket :hostname host :verify tls-verify :ca-file tls-ca-file))
                              socket)))
              (setf (redis-connection-stream backend) stream)
              (%handshake backend stream)
