@@ -1,11 +1,11 @@
 (defsystem "redis-protocol"
-  :version "0.2.0"
+  :version "0.2.1"
   :description "Redis / Valkey client over RESP3: connection (TCP, TLS, AUTH, SELECT, reconnect), typed commands (strings, keys, hashes, lists, sets, sorted sets, streams, scripts), pipelines, MULTI / EXEC / WATCH, pub/sub"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "encoding-protocol" "0.3.0")
                "flexi-streams"
-               "usocket" (:version "io-socket" "0.2.0") (:version "quri" "0.7.2") (:version "cl-stack-ssl" "3.5.9.19")
+               "usocket" (:version "io-socket" "0.12.0") "io-socket/tls" (:version "quri" "0.7.2") (:version "cl-stack-ssl" "3.5.9.20")
                "bordeaux-threads")
   :serial t
   :pathname "src"
