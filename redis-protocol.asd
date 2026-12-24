@@ -19,7 +19,7 @@
   :in-order-to ((test-op (test-op "redis-protocol/tests"))))
 
 (defsystem "redis-protocol/tests"
-  :depends-on ("redis-protocol" "rove" "bordeaux-threads")
+  :depends-on ("redis-protocol" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2") "bordeaux-threads")
   :pathname "tests"
   :serial t
   :components ((:file "package")
