@@ -66,14 +66,6 @@ shared between threads (pub/sub and blocking reads want their own)."))
   (let ((p (search "://" url)))
     (if p (+ p 3) 0)))
 
-(defun %mask-query-item (item)
-  "Query ITEM (name=value) for an error report: the value masked, except db's."
-  (let ((eq (position #\= item)))
-    (cond ((zerop (length item)) item)
-          ((and eq (string= "db" item :end2 eq)) item)
-          (eq (concatenate 'string (subseq item 0 (1+ eq)) "***"))
-          (t "***"))))
-
 (defun %userinfo-needs-escaping-p (url)
   "True when the text of URL between :// and its last @ holds a character
 that a userinfo must percent-encode (RFC 3986 3.2.1 allows unreserved
@@ -126,61 +118,6 @@ takes it: an IPv6 literal ([::1], [fe80::1%25en0]) without its brackets.
       (format nil "[~A]" host)
       host))
 
-(defun %redact-url (url)
-  "URL for an error report, with whatever may be a secret masked as ***:
-URLs come from configuration, and reports end up in logs. Masked are the
-password in the userinfo (all of the userinfo when it has no colon), every
-query value but db's (a redis-py URL may carry ?password=) and the
-fragment. A port that is not a number, or any port after an empty host
-with no @ (redis://:password with no @host), is taken to be a password:
-it and the rest of the URL are masked, since an unescaped / ? or # in it
-would otherwise end it early. The userinfo is taken to end at the LAST @,
-not at the first / ? or #, so a password that holds one of those
-unescaped (base64 passwords hold / + =) is masked too. A URL with no ://
-(redis:/:password) has no authority to tell a password from: all of it
-past the scheme is masked. This can over-mask a malformed URL, never
-under-mask it."
-  (unless (search "://" url)
-    (let ((colon (position #\: url)))
-      (return-from %redact-url
-        (if colon
-            (concatenate 'string (subseq url 0 (1+ colon)) "***")
-            "***"))))
-  (let* ((start (%url-authority-start url))
-         (at (position #\@ url :start start :from-end t))
-         (colon (and at (position #\: url :start start :end at)))
-         (host-start (if at (1+ at) start))
-         (host-end (or (position-if (lambda (c) (find c "/?#")) url :start host-start)
-                       (length url)))
-         (bracket (and (< host-start host-end)
-                       (char= #\[ (char url host-start))
-                       (position #\] url :start host-start :end host-end)))
-         (port-colon (position #\: url :start (or bracket host-start) :end host-end))
-         (tail (subseq url host-end))
-         (hash (position #\# tail))
-         (query (position #\? tail :end hash)))
-    (with-output-to-string (out)
-      (write-string url out :end start)
-      (cond (colon (write-string url out :start start :end (1+ colon))
-                   (write-string "***@" out))
-            (at (write-string "***@" out)))
-      (cond ((and port-colon
-                  (or (and (null at) (= port-colon host-start))
-                      (notevery #'digit-char-p (subseq url (1+ port-colon) host-end))))
-             ;; A password, not a port: mask it through to the end.
-             (write-string url out :start host-start :end (1+ port-colon))
-             (write-string "***" out))
-            (t
-             (write-string url out :start host-start :end host-end)
-             (write-string tail out :end (or query hash (length tail)))
-             (when query
-               (format out "?~{~A~^&~}"
-                       (mapcar #'%mask-query-item
-                               (uiop:split-string (subseq tail (1+ query) hash)
-                                                  :separator "&"))))
-             (when hash
-               (write-string "#***" out)))))))
-
 (defun %parse-db (text url)
   (handler-case (let ((n (parse-integer text)))
                   (check-type n (integer 0))
@@ -200,10 +137,10 @@ TLS) the way redis-py's from_url reads it. → plist :host :port :username
    ignored. A fragment is ignored.
  - User, password, host, path and query are percent-decoded; / ? # @ and
    % in a user or password must be percent-encoded, as in any URL.
-Errors are REDIS-ERRORs that print the URL with the password and the query
-values masked (redis://user:***@host, see %REDACT-URL)."
+Errors are REDIS-ERRORs that print the URL with the user, password and query
+values but db's masked (redis://[REDACTED]@host, REDACTION-PROTOCOL:REDACT-URL)."
   (check-type url string)
-  (let ((shown (%redact-url url)))
+  (let ((shown (redaction-protocol:redact-url url :shown-parameters '("db"))))
     (labels ((refuse (what)
                ;; The escaping hint only when the user or password holds a
                ;; character that must be escaped: then it is the likely cause.
