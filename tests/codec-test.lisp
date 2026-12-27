@@ -29,3 +29,15 @@
              (redis-server-error (e) e))))
     (ok (equal "WRONGTYPE" (redis-server-error-code e)))
     (ok (equal "k" (redis-error-key e)))))
+
+(deftest-parametrize bad-redis-url-errors-mask-secrets
+    ((url shown)
+     ("http://app:s3cret@h/" "http://[REDACTED]@h/")
+     ("redis://app:s3/cret@h/" "redis://[REDACTED]@h/")
+     ("redis://h/0?db=1&password=s3cret" "redis://h/0?db=1&password=[REDACTED]")
+     ("redis://:s3cret" "redis://:[REDACTED]")
+     ("redis:/:s3cret" "redis:[REDACTED]"))
+  (let ((text (handler-case (progn (redis-protocol:parse-redis-url url) "no error")
+                (redis-protocol:redis-error (e) (princ-to-string e)))))
+    (ok (search shown text) text)
+    (ng (search "cret" text))))
